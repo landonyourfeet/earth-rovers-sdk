@@ -386,6 +386,28 @@ async function handleUserPublished(user, mediaType) {
  *
  * @param  {string} user - The {@link  https://docs.agora.io/en/Voice/API%20Reference/web_ng/interfaces/iagorartcremoteuser.html| remote user} to remove.
  */
+// ★ OKCREAL (Dec 19, 2026 — package 4B): black or missing camera frames → re-subscribe each published video track in
+//   place (unsubscribe, then the same serialized subscribe the join uses). The server calls this before a full rejoin.
+window.okcResubscribeVideo = async function () {
+  const out = {};
+  for (const id of Object.keys(remoteUsers)) {
+    const user = remoteUsers[id];
+    if (!user || !user.hasVideo) { out[id] = "no video published"; continue; }
+    try {
+      try { await client.unsubscribe(user, "video"); } catch (_) {}
+      await subscribe(user, "video");
+      out[id] = "resubscribed";
+    } catch (e) {
+      out[id] = "failed: " + String((e && e.message) || e).slice(0, 80);
+    }
+  }
+  out.rtc_state = client && client.connectionState;
+  return out;
+};
+window.okcRtcState = function () {
+  return { state: client && client.connectionState, users: Object.keys(remoteUsers), video: Object.keys(remoteUsers).filter((k) => remoteUsers[k] && remoteUsers[k].videoTrack) };
+};
+
 function handleUserUnpublished(user, mediaType) {
   if (mediaType === "video") {
     const id = user.uid;

@@ -287,6 +287,15 @@ def launch_diagnosis(err_text: str, console: list, chrome_log: Optional[list] = 
     return " · ".join(parts)[:600]
 
 
+class ParkedError(RuntimeError):
+    """★ OKCREAL (Dec 19, 2026 — package 4C): the rover is parked (POST /standby). A READ never relaunches Chrome; only
+    /wake, a moving /control, a dock/return start or a mission does (main.py clears `parked` first)."""
+
+
+# ★ OKCREAL (Dec 19, 2026 — package 4A): what a dead or expired Agora/FrodoBots token looks like in a failed join
+TOKEN_FAILURE_RE = re.compile(r"RTM\b.*login failure|login failure.*RTM|RtmTimeoutError|Error Code 9\b|Error Code 6\b|Error Code 5\b|token expired|invalid token|TOKEN_EXPIRED|INVALID_TOKEN", re.I)
+
+
 class BrowserService:
     def __init__(self):
         self._playwright = None
@@ -320,6 +329,12 @@ class BrowserService:
         # Large enough for the legacy front/rear/map element captures without
         # paying for an 8.3-megapixel headless render surface on every frame.
         self._viewport = {"width": 1920, "height": 1200}
+        # ★ OKCREAL (Dec 19, 2026 — package 4C): parked by /standby. While parked, ensure_page() refuses to launch.
+        self.parked = False
+        # ★ OKCREAL (Dec 19, 2026 — package 4A): main.py registers clear_auth here; a join that fails on a token error calls it
+        #   so the very next try fetches fresh FrodoBots/Agora tokens (no container restart).
+        self.on_auth_failure = None
+        self.auth_failures_cleared = 0
 
     def _get_lock(self) -> asyncio.Lock:
         # On Python 3.9 an asyncio.Lock binds to the loop present when it is
@@ -347,9 +362,13 @@ class BrowserService:
         # not serialize on the init lock once the page is up.
         if self.is_ready:
             return self._page
+        if self.parked:
+            raise ParkedError("rover is parked (standby) - POST /wake to open a session")
         async with self._get_lock():
             if self.is_ready:
                 return self._page
+            if self.parked:
+                raise ParkedError("rover is parked (standby) - POST /wake to open a session")
             await self._teardown()
             try:
                 await asyncio.wait_for(self._launch(), timeout=LAUNCH_TIMEOUT_S)
@@ -365,6 +384,13 @@ class BrowserService:
                 )
                 self.last_error_at = time.time()
                 logger.error("Launch diagnosis: %s", self.last_error)
+                try:
+                    m = TOKEN_FAILURE_RE.search(" ".join([str(self.last_error or "")] + list(self._console)))
+                    if m and callable(self.on_auth_failure):
+                        self.auth_failures_cleared += 1
+                        self.on_auth_failure("join hung on a token error (%s)" % m.group(0)[:40])
+                except Exception:
+                    pass
                 await self._hard_reset()
                 raise RuntimeError(self.last_error)
             return self._page
@@ -526,6 +552,15 @@ class BrowserService:
             self.last_error_at = time.time()
             logger.error("Error initializing browser: %s", e)
             logger.error("Launch diagnosis: %s", self.last_error)
+            # ★ OKCREAL (package 4A): a token failure clears the cached tokens so the next attempt re-fetches them
+            try:
+                blob = " ".join([str(e), str(self.last_error or "")] + list(self._console))
+                m = TOKEN_FAILURE_RE.search(blob)
+                if m and callable(self.on_auth_failure):
+                    self.auth_failures_cleared += 1
+                    self.on_auth_failure("join failed on a token error (%s)" % m.group(0)[:40])
+            except Exception as cb_err:
+                logger.warning("clear_auth callback failed: %s", cb_err)
             await self._teardown()
             # A failed Playwright transport cannot recover by reusing the same
             # driver instance. Recreate it on the next warm-up attempt.
@@ -731,6 +766,19 @@ class BrowserService:
             )
         except Exception:
             return None
+
+    def console_tail(self, n: int = 12) -> list:
+        return list(self._console)[-n:]
+
+    async def resubscribe_video(self) -> Optional[dict]:
+        """★ OKCREAL (package 4B): re-subscribe the rover's video tracks in place (black / missing frames)."""
+        if not self.is_ready:
+            return None
+        self._rear_camera = None
+        return await self._run(
+            lambda page: page.evaluate("async () => window.okcResubscribeVideo ? await window.okcResubscribeVideo() : null"),
+            retry_on_disconnect=False,
+        )
 
     async def reset(self):
         """Force a relaunch on next use — rebuilds the page, the Agora

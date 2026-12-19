@@ -18,7 +18,8 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from typing import Literal, Optional
 
-from browser_service import FEED_QUALITY, FORMAT, QUALITY, BrowserService, become_subreaper, host_facts
+from browser_service import FEED_QUALITY, FORMAT, QUALITY, BrowserService, ParkedError, become_subreaper, host_facts
+import sys
 from rtm_client import RtmClient
 from telemetry_hub import TelemetryHub
 from tts_service import generate_speech
@@ -65,7 +66,10 @@ async def lifespan(app: FastAPI):
     warmup_task = asyncio.create_task(warmup_browser_when_ready())
     odo_task = asyncio.create_task(_odo_ticker())   # ★ OKCREAL: dead-reckoning integrator for RETURN TO DOCK
     reap_task = asyncio.create_task(_reaper())   # ★ OKCREAL (RV2g): reap orphaned Chrome processes
+    okc_tasks = _okc.start_background()   # ★ OKCREAL (Dec 19, 2026): RTM monitor + camera health monitor
     yield
+    for t in okc_tasks:
+        t.cancel()
     odo_task.cancel()
     with contextlib.suppress(asyncio.CancelledError):
         await odo_task
@@ -84,6 +88,23 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(lifespan=lifespan)
+
+
+# ★ OKCREAL (Dec 19, 2026 — package 4C): while PARKED a read answers at once - no Chrome launch and no token fetch
+_PARKED_READS = ("/data", "/v2/", "/feed", "/screenshot", "/audio-feed", "/rtc-config", "/live-status", "/audio-status")
+
+
+@app.middleware("http")
+async def _parked_reads(request, call_next):
+    if request.method == "GET" and browser_service.parked and not browser_service.is_ready and request.url.path.startswith(_PARKED_READS):
+        return JSONResponse(status_code=503, content={"detail": "rover is parked (standby) - POST /wake to open a session", "parked": True})
+    return await call_next(request)
+
+
+@app.exception_handler(ParkedError)
+async def _parked_handler(request, exc):
+    # ★ OKCREAL 4C: a read on a parked rover answers at once - it never relaunches Chrome
+    return JSONResponse(status_code=503, content={"detail": str(exc), "parked": True})
 
 
 app.add_middleware(
@@ -110,12 +131,50 @@ auth_response_data = {}
 checkpoints_list_data = {}
 auth_lock = None
 auth_lock_loop = None
+# ★ OKCREAL (Dec 19, 2026 — package 4A, from the live Railway logs): auth_common() kept FrodoBots/Agora tokens in memory forever
+#   (neither rover service sets MISSION_SLUG, so /end-mission never ran), and after a long uptime every rejoin died on
+#   "AgoraRTM client login failure RtmTimeoutError: Error Code 9". Tokens now carry their fetch time and expire after
+#   SDK_TOKEN_MAX_AGE_S (default 6 h); clear_auth() drops them (and the checkpoints) so the next caller fetches fresh ones.
+auth_fetched_at = 0.0
+auth_cleared_total = 0
+auth_last_clear = None   # {"at": epoch, "reason": str}
+SDK_TOKEN_MAX_AGE_S = float(os.getenv("SDK_TOKEN_MAX_AGE_S", "21600"))
+
+
+def clear_auth(reason: str):
+    """Forget the cached FrodoBots/Agora tokens (mirrors /end-mission's reset). Never logs a token."""
+    global auth_response_data, checkpoints_list_data, auth_fetched_at, auth_cleared_total, auth_last_clear
+    had = bool(auth_response_data)
+    auth_response_data = {}
+    checkpoints_list_data = {}
+    auth_fetched_at = 0.0
+    if had:
+        auth_cleared_total += 1
+        auth_last_clear = {"at": time.time(), "reason": str(reason)[:160]}
+        logger.warning("SDK tokens cleared (%s) - the next join fetches fresh ones", reason)
+
+
+def auth_age_s():
+    return round(time.time() - auth_fetched_at, 1) if (auth_response_data and auth_fetched_at) else None
+
+
+def auth_is_stale() -> bool:
+    return bool(auth_response_data) and SDK_TOKEN_MAX_AGE_S > 0 and bool(auth_fetched_at) and (time.time() - auth_fetched_at) > SDK_TOKEN_MAX_AGE_S
 INGEST_TOKEN = secrets.token_urlsafe(32)
 
 app.mount("/static", StaticFiles(directory="./static"), name="static")
 
 browser_service = BrowserService()
+browser_service.on_auth_failure = clear_auth   # ★ OKCREAL 4A: a join that fails on a token error drops the cached tokens
 telemetry_hub = TelemetryHub()
+
+
+def session_live() -> bool:
+    """★ OKCREAL (Dec 19, 2026): is there a session a safety stop should keep chasing? With no MISSION_SLUG (both rovers),
+    clearing tokens to REFRESH them must never abandon a stop in flight - only parking does (the page is closed then)."""
+    if auth_response_data:
+        return True
+    return not os.getenv("MISSION_SLUG") and not browser_service.parked
 
 
 # ★ OKCREAL (Sep 5, 2026): rover microphone. PCM16 mono 16 kHz chunks arrive
@@ -388,13 +447,22 @@ async def get_status():
             or not os.getenv("MISSION_SLUG"),
             "rtm": await browser_service.rtm_health(),
             "video": video,
+            # ★ OKCREAL (Dec 19, 2026 — package 4): parked, token age, RTM recovery and camera health, for Connect and the API
+            "parked": browser_service.parked,
+            "auth_age_s": auth_age_s(),
+            "auth_max_age_s": SDK_TOKEN_MAX_AGE_S,
+            "auth_cleared_total": auth_cleared_total,
+            "auth_last_clear": auth_last_clear,
+            **_okc.status_extra(),
             **telemetry_hub.status(),
         }
     )
 
 
 async def auth_common():
-    global auth_lock, auth_lock_loop, auth_response_data
+    global auth_lock, auth_lock_loop, auth_response_data, auth_fetched_at
+    if auth_is_stale():
+        clear_auth("tokens older than SDK_TOKEN_MAX_AGE_S=%ds" % int(SDK_TOKEN_MAX_AGE_S))
     if auth_response_data:
         return auth_response_data
 
@@ -412,6 +480,7 @@ async def auth_common():
         env_tokens = get_env_tokens()
         if env_tokens:
             auth_response_data = env_tokens
+            auth_fetched_at = time.time()
             return auth_response_data
 
         auth_header = os.getenv("SDK_API_TOKEN")
@@ -445,6 +514,8 @@ async def auth_common():
             "SPECTATOR_RTC_TOKEN": response_data.get("SPECTATOR_RTC_TOKEN"),
             "BOT_TYPE": response_data.get("BOT_TYPE", "mini"),
         }
+        auth_fetched_at = time.time()
+        logger.info("SDK tokens fetched from FrodoBots (expire from cache after %ds)", int(SDK_TOKEN_MAX_AGE_S))
         return auth_response_data
 
 
@@ -699,6 +770,8 @@ def render_template(filename: str, template_vars: dict) -> HTMLResponse:
 
 async def render_index_html(is_spectator: bool):
     await need_start_mission()
+    if auth_is_stale():   # ★ OKCREAL 4A: never hand the joining page a token past its age
+        clear_auth("stale tokens before rendering /sdk")
     if not auth_response_data:
         await auth()
 
@@ -922,7 +995,10 @@ async def _deliver_confirmed_stop(lamp) -> bool:
     stop_command = {"linear": 0, "angular": 0, "lamp": lamp}
     attempt = 0
     delay = WATCHDOG_RETRY_DELAY_S
-    while auth_response_data:
+    while session_live():   # ★ OKCREAL: a token refresh must not abandon a stop in flight (was: while auth_response_data)
+        if not auth_response_data:
+            with contextlib.suppress(Exception):
+                await auth()
         attempt += 1
         try:
             async with _get_control_dispatch_lock():
@@ -982,7 +1058,7 @@ async def _control_watchdog(lamp, armed_at: float):
         " delivering safety stop",
         CONTROL_WATCHDOG_S,
     )
-    if not auth_response_data:
+    if not session_live():
         logger.info("Watchdog safety stop skipped: mission session cleared")
         return
     await asyncio.shield(_ensure_confirmed_stop(lamp))
@@ -990,14 +1066,27 @@ async def _control_watchdog(lamp, armed_at: float):
 
 @app.post("/control")
 async def control(request: Request):
-    await need_start_mission()
-    if not auth_response_data:
-        await auth()
-
     body = await request.json()
     command = body.get("command")
     if not command:
         raise HTTPException(status_code=400, detail="Command not provided")
+
+    # ★ OKCREAL (Dec 19, 2026 — package 4C/5): a PARKED rover has no session. A stop needs no session (nothing is moving);
+    #   a drive wakes it but is NOT replayed 20 s late - the caller gets 503 "waking" and sends it again once awake.
+    moving = _command_is_moving(command)
+    if browser_service.parked and not browser_service.is_ready:
+        if not moving:
+            return {"message": "parked - no session open, motors idle", "parked": True, "delivered": False}
+        _okc.wake_in_background("drive command while parked")
+        raise HTTPException(status_code=503, detail="rover was parked - waking now (about 20 s); send the command again once /status shows browser_ready")
+    await need_start_mission()
+    if not auth_response_data:
+        await auth()
+    # ★ OKCREAL (package 5): an API or mission drive never goes out blind - the front camera must be live
+    if moving and body.get("source") in ("api", "mission"):
+        blind = await _okc.blind_reason(command)
+        if blind:
+            raise HTTPException(status_code=409, detail="refused - " + blind)
 
     # ★ OKCREAL (Sep 5, 2026): a manual drive command or an explicit dock stop
     #   aborts self-docking — the human always wins.
@@ -1014,6 +1103,15 @@ async def control(request: Request):
         return {"message": "Command sent successfully"}
     except Exception as e:
         logger.error("Error sending control command: %s", str(e))
+        # ★ OKCREAL (Dec 19, 2026 — package 4B, myRover2 06:50 CT: "Page.evaluate: Error: RTM client is not connected" at
+        #   dispatchToRover). Never drop it silently and never say connected: start the RTM rejoin now; a STOP is retried on the
+        #   fresh link (the confirmed-stop path keeps chasing it); a drive is reported undelivered so the caller decides again.
+        if "RTM client is not connected" in str(e) or "rover did not receive" in str(e):
+            _okc.rtm_kick("control: " + str(e).split("\n", 1)[0][:80])
+            if not moving:
+                _ensure_confirmed_stop(command.get("lamp") or 0 if isinstance(command, dict) else 0)
+                raise HTTPException(status_code=503, detail="RTM link is down - rejoining with fresh tokens; the stop is being re-sent until the rover confirms it") from e
+            raise HTTPException(status_code=503, detail="RTM link is down - rejoining with fresh tokens; this drive command was NOT delivered") from e
         reason = browser_service.last_error or str(e).split("\n", 1)[0]
         detail = "Failed to send control command"
         if reason:
@@ -1031,8 +1129,13 @@ async def control(request: Request):
 @app.post("/standby")
 async def standby():
     try:
+        # ★ OKCREAL (Dec 19, 2026): stop everything first (a mission, a dock run, the last drive), then close the page and
+        #   PARK: reads stop relaunching Chrome (package 4C) and the tokens are dropped so the next wake joins fresh (4A).
+        stopped = await _okc.halt_all("standby", wait_s=4.0)
+        browser_service.parked = True
         await browser_service.close()
-        return {"message": "standby", "browser_ready": False}
+        clear_auth("standby")
+        return {"message": "standby", "browser_ready": False, "parked": True, "stop_confirmed": stopped.get("confirmed")}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"standby failed: {str(e)}") from e
 
@@ -1040,8 +1143,11 @@ async def standby():
 @app.post("/wake")
 async def wake():
     try:
+        browser_service.parked = False
+        if auth_is_stale():
+            clear_auth("stale tokens before wake")
         ok = await browser_service.warmup(max_attempts=3)
-        return {"message": "awake" if ok else "wake failed", "browser_ready": bool(ok)}
+        return {"message": "awake" if ok else "wake failed", "browser_ready": bool(ok), "parked": False}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"wake failed: {str(e)}") from e
 
@@ -3635,6 +3741,7 @@ async def return_post(request: Request):
     if action == "stop":
         await _return_cancel("stopped by operator"); await _dock_cancel("stopped by operator")
         return _return_status()
+    browser_service.parked = False   # ★ OKCREAL 4C: a return is an explicit request to drive - it may wake the rover
     if _return_active() or _dock_active():
         return _return_status()
     _ret["task"] = asyncio.create_task(_return_loop())
@@ -3829,6 +3936,8 @@ async def dock_post(request: Request):
     if action == "stop":
         await _dock_cancel("stopped by operator")
         return _dock_status()
+    if action in ("start", "test", "zero", "set_fix", "cal_seat"):
+        browser_service.parked = False   # ★ OKCREAL 4C: these need the camera - an explicit request may wake the rover
     if action == "zero":
         # parked square on the axis, looking at the dock: the wall slope and the X offset read now are build bias
         fr = await _dock_frame("front"); see = dock_see(fr.jpeg, "front") if fr else None
@@ -4465,3 +4574,8 @@ async def interventions_history():
             detail="Failed to retrieve interventions history",
         )
     return JSONResponse(content=response_data)
+
+
+# ★ OKCREAL (Dec 19, 2026 — Rover Autonomy API & Reliability Package): RTM monitor, camera health, ALL STOP, missions.
+import okc_autonomy  # noqa: E402
+_okc = okc_autonomy.install(app, sys.modules[__name__])

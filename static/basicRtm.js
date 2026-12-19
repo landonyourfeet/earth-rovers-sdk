@@ -17,6 +17,7 @@ $(document).ready(function () {
   // never fired and silently freezes rtmReady at its login value.
   function handleConnectionState(newState, reason) {
     window.rtmReady = newState === "CONNECTED";
+    window.rtmState = newState; window.rtmStateReason = reason; window.rtmStateAt = Date.now() / 1000;   // ★ OKCREAL 4B
     window.rtmAborted = newState === "ABORTED";
     console.log(
       "on connection state changed to " + newState + " reason: " + reason
@@ -77,6 +78,7 @@ $(document).ready(function () {
       })
       .catch((err) => {
         console.log("AgoraRTM client login failure", err);
+        window.rtmLoginError = String((err && (err.message || err.code)) || err);   // ★ OKCREAL 4A: read by the server
       });
   }
 
@@ -160,6 +162,10 @@ $(document).ready(function () {
       failed: window.rtmStats.failed,
       last_error: window.rtmStats.lastError,
       last_delivered_at: window.rtmStats.lastDeliveredAt,
+      state: window.rtmState || null,
+      state_reason: window.rtmStateReason || null,
+      state_at: window.rtmStateAt || null,
+      login_error: window.rtmLoginError || null,
     };
   };
 

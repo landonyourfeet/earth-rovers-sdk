@@ -161,8 +161,9 @@ class ControlWatchdogTest(unittest.IsolatedAsyncioTestCase):
         reset.assert_awaited_once()
 
     async def test_watchdog_skips_when_session_cleared(self):
+        # a MISSION that ended (MISSION_SLUG set, tokens gone) has no session to stop
         confirmed = AsyncMock(return_value=True)
-        with patch.object(main, "CONTROL_WATCHDOG_S", 0.05), patch.object(
+        with patch.dict(os.environ, {"MISSION_SLUG": "mission"}), patch.object(main, "CONTROL_WATCHDOG_S", 0.05), patch.object(
             main.browser_service, "send_message_confirmed", confirmed
         ):
             main.arm_control_watchdog({"linear": 1, "angular": 0})
@@ -170,6 +171,30 @@ class ControlWatchdogTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.2)
 
         confirmed.assert_not_awaited()
+
+    async def test_watchdog_skips_when_parked(self):
+        confirmed = AsyncMock(return_value=True)
+        with patch.object(main, "CONTROL_WATCHDOG_S", 0.05), patch.object(
+            main.browser_service, "send_message_confirmed", confirmed
+        ), patch.object(main.browser_service, "parked", True):
+            main.arm_control_watchdog({"linear": 1, "angular": 0})
+            main.auth_response_data = {}
+            await asyncio.sleep(0.2)
+
+        confirmed.assert_not_awaited()
+
+    async def test_token_refresh_never_abandons_the_stop(self):
+        # ★ OKCREAL 4A: no MISSION_SLUG (both rovers) - clearing tokens to refresh them must still deliver the stop
+        confirmed = AsyncMock(return_value=True)
+        os.environ.pop("MISSION_SLUG", None)
+        with patch.object(main, "CONTROL_WATCHDOG_S", 0.05), patch.object(
+            main.browser_service, "send_message_confirmed", confirmed
+        ), patch.object(main, "auth", AsyncMock(return_value={})):
+            main.arm_control_watchdog({"linear": 1, "angular": 0})
+            main.clear_auth("test refresh")
+            await asyncio.sleep(0.3)
+
+        confirmed.assert_awaited()
 
 
 class CheckpointSafetyTest(unittest.IsolatedAsyncioTestCase):
